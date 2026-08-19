@@ -43,6 +43,13 @@
 //! `set_paused(true)` blocks `stake` only. `unstake`, `update_position_state`
 //! and `emergency_withdraw` stay available on purpose: a user must always be
 //! able to exit a position, even while the contract is paused.
+//!
+//! # Immutable position terms
+//!
+//! The emergency withdrawal rate is snapshotted into the position when it is
+//! opened. Admin changes to [`StakingConfig::penalty_bps`] therefore only
+//! affect future positions and can never retroactively increase the penalty
+//! charged on funds that are already locked.
 use soroban_sdk::{contract, contractimpl, token, Address, Env, String, Vec};
 
 use crate::errors::StakingError;
@@ -70,7 +77,7 @@ impl StakingContract {
     /// # Errors
     /// * `AlreadyInitialized` - Configuration already exists
     /// * `InvalidPenalty` - `penalty_bps` exceeds 10_000 (100%)
-    /// * `InvalidAddress` - Treasury is the staking contract itself
+    /// * `InvalidAddress` - Admin or treasury is the staking contract itself
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -83,7 +90,11 @@ impl StakingContract {
         if penalty_bps > BPS_DENOMINATOR {
             return Err(StakingError::InvalidPenalty);
         }
-        if treasury == env.current_contract_address() {
+        let contract = env.current_contract_address();
+        // The contract can never authorize itself, so either address pointing
+        // at the contract would permanently brick the admin entry points or
+        // trap the penalty share inside the contract.
+        if treasury == contract || admin == contract {
             return Err(StakingError::InvalidAddress);
         }
 
@@ -107,8 +118,9 @@ impl StakingContract {
     /// CHECKS: contract initialized and not paused, positive amount, lock
     /// duration inside `[MIN_LOCK_DURATION_SECS, MAX_LOCK_DURATION_SECS]`.
     ///
-    /// EFFECTS: creates the position (`Active` -> `Locked`), indexes it under
-    /// the staker and increases the staker/token balance.
+    /// EFFECTS: creates the position (`Active` -> `Locked`), snapshots the
+    /// emergency penalty rate, indexes the position under the staker and
+    /// increases the staker/token balance.
     ///
     /// INTERACTIONS: pulls `amount` from the staker into the contract.
     ///
@@ -120,6 +132,7 @@ impl StakingContract {
     /// * `Paused` - New stakes are currently disabled
     /// * `InvalidAmount` - `amount` is zero or negative
     /// * `InvalidLockDuration` - Lock duration outside the accepted range
+    /// * `InvalidAddress` - `token` is the staking contract itself
     /// * `ArithmeticError` - Balance or timestamp arithmetic overflowed
     pub fn stake(
         env: Env,
@@ -137,6 +150,9 @@ impl StakingContract {
         }
         if !(MIN_LOCK_DURATION_SECS..=MAX_LOCK_DURATION_SECS).contains(&lock_duration) {
             return Err(StakingError::InvalidLockDuration);
+        }
+        if token == env.current_contract_address() {
+            return Err(StakingError::InvalidAddress);
         }
 
         staker.require_auth();
@@ -159,6 +175,9 @@ impl StakingContract {
             unlock_at,
             state: PositionState::Active,
             withdrawn_at: None,
+            // Snapshot the penalty rate: the terms a staker agreed to when
+            // locking the funds must not change under them afterwards.
+            penalty_bps: config.penalty_bps,
             penalty_paid: 0,
         };
         Self::transition(&env, &mut position, PositionState::Locked)?;
@@ -184,11 +203,17 @@ impl StakingContract {
         Ok(position_id)
     }
 
-    /// Realise the time based `Locked -> Claimable` transition of a position.
+    /// Realise the time based `Locked -> Claimable` transition of a position
+    /// and keep its storage entries alive.
     ///
     /// Permissionless: it only reflects the passage of time and never moves
     /// funds. Positions that are not `Locked`, or whose lock has not elapsed,
     /// are returned unchanged.
+    ///
+    /// Lock periods may run for far longer than the storage TTL window, so
+    /// this entry point doubles as the keep alive for the position, the staker
+    /// balance and the staker index: anyone may call it to stop a long lived
+    /// position from being archived before its lock elapses.
     ///
     /// # Returns
     /// The state of the position after the call.
@@ -210,6 +235,10 @@ impl StakingContract {
             Self::transition(&env, &mut position, PositionState::Claimable)?;
             StakingStorage::save_position(&env, &position);
         }
+
+        // Refresh the TTLs even when nothing changed, so a still locked
+        // position stays reachable for the whole lock period.
+        StakingStorage::extend_position_ttl(&env, &position);
 
         Ok(position.state)
     }
@@ -280,9 +309,12 @@ impl StakingContract {
     /// Exit a position before its lock elapsed, paying the configured penalty.
     ///
     /// The penalty (`amount * penalty_bps / 10_000`) is routed to the treasury
-    /// and the remainder is returned to the staker. Withdrawing a position
-    /// whose lock already elapsed charges no penalty. Emergency withdrawal is
-    /// intentionally **not** blocked while the contract is paused.
+    /// and the remainder is returned to the staker. The rate used is the one
+    /// snapshotted on the position when it was opened, never the current
+    /// configuration, so an admin cannot raise the penalty on funds that are
+    /// already locked. Withdrawing a position whose lock already elapsed
+    /// charges no penalty. Emergency withdrawal is intentionally **not**
+    /// blocked while the contract is paused.
     ///
     /// # Returns
     /// The penalty amount that was routed to the treasury.
@@ -315,7 +347,7 @@ impl StakingContract {
 
         // A position whose lock already elapsed pays no penalty.
         let penalty = if now < position.unlock_at {
-            Self::penalty_for(amount, config.penalty_bps)?
+            Self::penalty_for(amount, position.penalty_bps)?
         } else {
             0
         };
@@ -361,6 +393,9 @@ impl StakingContract {
     }
 
     /// Update the emergency withdrawal penalty (admin only).
+    ///
+    /// Applies to positions opened after this call only. Positions that are
+    /// already locked keep the rate they were opened with.
     ///
     /// # Errors
     /// * `NotInitialized` - Contract has no configuration yet
@@ -427,15 +462,14 @@ impl StakingContract {
         StakingStorage::get_config(&env)
     }
 
-    /// Penalty that an emergency withdrawal of `position_id` would charge now.
+    /// Penalty that an emergency withdrawal of `position_id` would charge now,
+    /// using the rate snapshotted on the position.
     ///
     /// # Errors
-    /// * `NotInitialized` - Contract has no configuration yet
     /// * `PositionNotFound` - No position with this id
     /// * `AlreadyWithdrawn` - Position has already been closed
     /// * `ArithmeticError` - Penalty arithmetic overflowed
     pub fn quote_emergency_penalty(env: Env, position_id: u64) -> Result<i128, StakingError> {
-        let config = StakingStorage::get_config(&env)?;
         let position = StakingStorage::require_position(&env, position_id)?;
         if position.state.is_terminal() {
             return Err(StakingError::AlreadyWithdrawn);
@@ -443,7 +477,7 @@ impl StakingContract {
         if env.ledger().timestamp() >= position.unlock_at {
             return Ok(0);
         }
-        Self::penalty_for(position.amount, config.penalty_bps)
+        Self::penalty_for(position.amount, position.penalty_bps)
     }
 
     // --- Upgrade functions ---

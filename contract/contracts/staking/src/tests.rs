@@ -1,5 +1,6 @@
 //! Tests for the Staking contract.
 
+use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
 use soroban_sdk::token::Client as TokenClient;
 use soroban_sdk::token::StellarAssetClient as TokenAdminClient;
@@ -8,7 +9,8 @@ use soroban_sdk::{Address, Bytes, Env, String};
 use crate::errors::StakingError;
 use crate::staking_impl::{StakingContract, StakingContractClient};
 use crate::types::{
-    PositionState, BPS_DENOMINATOR, MAX_LOCK_DURATION_SECS, MIN_LOCK_DURATION_SECS,
+    DataKey, PositionState, BPS_DENOMINATOR, LEDGER_TTL, MAX_LOCK_DURATION_SECS,
+    MIN_LOCK_DURATION_SECS,
 };
 
 /// 10% emergency withdrawal penalty used by most tests.
@@ -165,6 +167,7 @@ fn test_stake_success() {
     assert_eq!(position.unlock_at, LOCK);
     assert_eq!(position.state, PositionState::Locked);
     assert_eq!(position.withdrawn_at, None);
+    assert_eq!(position.penalty_bps, PENALTY_BPS);
     assert_eq!(position.penalty_paid, 0);
 
     // Balance index and staker index updated.
@@ -935,4 +938,258 @@ fn test_get_unknown_upgrade_proposal_fails() {
             .unwrap(),
         StakingError::UpgradeProposalNotFound
     );
+}
+
+// --- Regression coverage for confirmed defects ---
+
+#[test]
+fn test_initialize_rejects_contract_as_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let client = create_client(&env);
+    let treasury = Address::generate(&env);
+    let admin = client.address.clone();
+
+    let result = client.try_initialize(&admin, &PENALTY_BPS, &treasury);
+
+    assert_eq!(result.err().unwrap().unwrap(), StakingError::InvalidAddress);
+}
+
+#[test]
+fn test_stake_rejects_contract_as_token() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let f = setup(&env, PENALTY_BPS);
+    let token = f.client.address.clone();
+
+    let result = f.client.try_stake(&f.staker, &token, &AMOUNT, &LOCK);
+
+    assert_eq!(result.err().unwrap().unwrap(), StakingError::InvalidAddress);
+}
+
+/// The penalty rate is part of the terms a staker agreed to. Raising it after
+/// the funds are locked must not let the admin confiscate the principal.
+#[test]
+fn test_penalty_rate_is_snapshotted_at_stake_time() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    // Staker locks funds while the advertised penalty is 0%.
+    let f = setup(&env, 0);
+    let position_id = f.client.stake(&f.staker, &f.token, &AMOUNT, &LOCK);
+    assert_eq!(f.client.get_position(&position_id).penalty_bps, 0);
+
+    // Admin raises the penalty to 100% afterwards.
+    f.client.update_penalty(&f.admin, &BPS_DENOMINATOR);
+    assert_eq!(f.client.get_config().penalty_bps, BPS_DENOMINATOR);
+
+    // The existing position keeps its original terms.
+    assert_eq!(f.client.quote_emergency_penalty(&position_id), 0);
+    assert_eq!(f.client.emergency_withdraw(&f.staker, &position_id), 0);
+    assert_eq!(balance_of(&env, &f.token, &f.staker), AMOUNT);
+    assert_eq!(balance_of(&env, &f.token, &f.treasury), 0);
+}
+
+/// The mirror case: lowering the rate does not change locked positions either,
+/// and the new rate applies to positions opened afterwards.
+#[test]
+fn test_penalty_update_only_applies_to_new_positions() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let f = setup(&env, BPS_DENOMINATOR);
+    mint(&env, &f.token, &f.staker, AMOUNT);
+    let old_position = f.client.stake(&f.staker, &f.token, &AMOUNT, &LOCK);
+
+    f.client.update_penalty(&f.admin, &0u32);
+    let new_position = f.client.stake(&f.staker, &f.token, &AMOUNT, &LOCK);
+
+    assert_eq!(f.client.get_position(&old_position).penalty_bps, 10_000);
+    assert_eq!(f.client.get_position(&new_position).penalty_bps, 0);
+    assert_eq!(f.client.quote_emergency_penalty(&old_position), AMOUNT);
+    assert_eq!(f.client.quote_emergency_penalty(&new_position), 0);
+
+    assert_eq!(f.client.emergency_withdraw(&f.staker, &new_position), 0);
+    assert_eq!(
+        f.client.emergency_withdraw(&f.staker, &old_position),
+        AMOUNT
+    );
+    assert_eq!(f.client.get_position(&old_position).penalty_bps, 10_000);
+    assert_eq!(f.client.get_position(&old_position).penalty_paid, AMOUNT);
+}
+
+/// Lock periods may outlast the storage TTL window, so `update_position_state`
+/// has to keep the position and its balance entries reachable even while there
+/// is no state change to realise.
+#[test]
+fn test_update_position_state_refreshes_ttls() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| {
+        li.sequence_number = 1_000;
+        li.min_persistent_entry_ttl = 1_000;
+        li.max_entry_ttl = 2_000_000;
+    });
+
+    let f = setup(&env, PENALTY_BPS);
+    // A lock far longer than a single TTL window.
+    let position_id = f
+        .client
+        .stake(&f.staker, &f.token, &AMOUNT, &MAX_LOCK_DURATION_SECS);
+
+    let position_key = DataKey::Position(position_id);
+    let balance_key = DataKey::Balance(f.staker.clone(), f.token.clone());
+    let index_key = DataKey::StakerPositions(f.staker.clone());
+    let ttls = || {
+        env.as_contract(&f.client.address, || {
+            (
+                env.storage().persistent().get_ttl(&position_key),
+                env.storage().persistent().get_ttl(&balance_key),
+                env.storage().persistent().get_ttl(&index_key),
+            )
+        })
+    };
+
+    assert_eq!(ttls(), (LEDGER_TTL, LEDGER_TTL, LEDGER_TTL));
+
+    // Move most of the way through the TTL window without touching the entries.
+    let elapsed = LEDGER_TTL - 1_000;
+    env.ledger()
+        .with_mut(|li| li.sequence_number = 1_000 + elapsed);
+    assert_eq!(ttls().0, 1_000);
+
+    // The position is still locked, so nothing transitions, but the TTLs of the
+    // position, the balance and the staker index are all refreshed.
+    assert_eq!(
+        f.client.update_position_state(&position_id),
+        PositionState::Locked
+    );
+    assert_eq!(ttls(), (LEDGER_TTL, LEDGER_TTL, LEDGER_TTL));
+}
+
+// --- Authorization coverage ---
+
+#[test]
+fn test_entry_points_require_auth_from_the_expected_address() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let f = setup(&env, PENALTY_BPS);
+
+    let position_id = f.client.stake(&f.staker, &f.token, &AMOUNT, &LOCK);
+    assert_eq!(env.auths().len(), 1);
+    assert_eq!(env.auths().first().unwrap().0, f.staker);
+
+    f.client.set_paused(&f.admin, &true);
+    assert_eq!(env.auths().first().unwrap().0, f.admin);
+    f.client.set_paused(&f.admin, &false);
+
+    f.client.update_penalty(&f.admin, &PENALTY_BPS);
+    assert_eq!(env.auths().first().unwrap().0, f.admin);
+
+    f.client.set_treasury(&f.admin, &f.treasury);
+    assert_eq!(env.auths().first().unwrap().0, f.admin);
+
+    // Permissionless: reflects the passage of time only.
+    f.client.update_position_state(&position_id);
+    assert!(env.auths().is_empty());
+
+    f.client.emergency_withdraw(&f.staker, &position_id);
+    assert_eq!(env.auths().first().unwrap().0, f.staker);
+
+    let second = f.client.stake(&f.staker, &f.token, &1i128, &LOCK);
+    env.ledger().with_mut(|li| li.timestamp = LOCK);
+    f.client.unstake(&f.staker, &second);
+    assert_eq!(env.auths().first().unwrap().0, f.staker);
+}
+
+// --- Accounting invariants ---
+
+#[test]
+fn test_contract_holdings_match_tracked_balances() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let f = setup(&env, PENALTY_BPS);
+    let other = Address::generate(&env);
+    mint(&env, &f.token, &other, 900);
+
+    let a = f.client.stake(&f.staker, &f.token, &400i128, &LOCK);
+    f.client.stake(&f.staker, &f.token, &600i128, &LOCK);
+    let c = f.client.stake(&other, &f.token, &900i128, &LOCK);
+
+    let tracked =
+        || f.client.get_balance(&f.staker, &f.token) + f.client.get_balance(&other, &f.token);
+    assert_eq!(balance_of(&env, &f.token, &f.client.address), tracked());
+
+    // Early exit of one position: principal leaves as payout plus penalty.
+    f.client.emergency_withdraw(&other, &c);
+    assert_eq!(balance_of(&env, &f.token, &f.client.address), tracked());
+    assert_eq!(f.client.get_balance(&other, &f.token), 0);
+
+    // Normal exit of another one.
+    env.ledger().with_mut(|li| li.timestamp = LOCK);
+    f.client.unstake(&f.staker, &a);
+    assert_eq!(balance_of(&env, &f.token, &f.client.address), tracked());
+    assert_eq!(f.client.get_balance(&f.staker, &f.token), 600);
+}
+
+#[test]
+fn test_emergency_withdraw_from_explicit_claimable_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let f = setup(&env, PENALTY_BPS);
+    let position_id = f.client.stake(&f.staker, &f.token, &AMOUNT, &LOCK);
+
+    env.ledger().with_mut(|li| li.timestamp = LOCK);
+    assert_eq!(
+        f.client.update_position_state(&position_id),
+        PositionState::Claimable
+    );
+
+    // `Claimable -> Withdrawn` is a valid edge and charges no penalty.
+    assert_eq!(f.client.emergency_withdraw(&f.staker, &position_id), 0);
+    assert_eq!(balance_of(&env, &f.token, &f.staker), AMOUNT);
+    assert_eq!(f.client.get_balance(&f.staker, &f.token), 0);
+}
+
+#[test]
+fn test_withdrawn_position_is_immutable() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let f = setup(&env, PENALTY_BPS);
+    let position_id = f.client.stake(&f.staker, &f.token, &AMOUNT, &LOCK);
+
+    env.ledger().with_mut(|li| li.timestamp = LOCK);
+    f.client.unstake(&f.staker, &position_id);
+    let snapshot = f.client.get_position(&position_id);
+
+    // Every mutating entry point refuses to touch a terminal position.
+    for err in [
+        f.client
+            .try_unstake(&f.staker, &position_id)
+            .err()
+            .unwrap()
+            .unwrap(),
+        f.client
+            .try_emergency_withdraw(&f.staker, &position_id)
+            .err()
+            .unwrap()
+            .unwrap(),
+        f.client
+            .try_update_position_state(&position_id)
+            .err()
+            .unwrap()
+            .unwrap(),
+    ] {
+        assert_eq!(err, StakingError::AlreadyWithdrawn);
+    }
+
+    assert_eq!(f.client.get_position(&position_id), snapshot);
+    assert_eq!(balance_of(&env, &f.token, &f.staker), AMOUNT);
+    assert_eq!(balance_of(&env, &f.token, &f.client.address), 0);
 }

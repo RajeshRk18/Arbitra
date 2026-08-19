@@ -83,6 +83,28 @@ impl StakingStorage {
             .extend_ttl(&key, LEDGER_TTL, LEDGER_TTL);
     }
 
+    /// Bump the TTL of every entry a position depends on without writing them.
+    ///
+    /// Lock periods may last far longer than [`LEDGER_TTL`] ledgers, so without
+    /// a keep alive path the position, the staker balance and the staker index
+    /// would be archived before the staker is allowed to unstake. This is the
+    /// permissionless refresh used by
+    /// [`crate::staking_impl::StakingContract::update_position_state`].
+    pub fn extend_position_ttl(env: &Env, position: &StakingPosition) {
+        let storage = env.storage().persistent();
+        storage.extend_ttl(&DataKey::Position(position.id), LEDGER_TTL, LEDGER_TTL);
+
+        let balance_key = DataKey::Balance(position.staker.clone(), position.token.clone());
+        if storage.has(&balance_key) {
+            storage.extend_ttl(&balance_key, LEDGER_TTL, LEDGER_TTL);
+        }
+
+        let index_key = DataKey::StakerPositions(position.staker.clone());
+        if storage.has(&index_key) {
+            storage.extend_ttl(&index_key, LEDGER_TTL, LEDGER_TTL);
+        }
+    }
+
     // --- Per staker position index ---
 
     /// Every position id ever opened by `staker` (withdrawn ones included).

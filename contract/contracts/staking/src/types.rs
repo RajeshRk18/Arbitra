@@ -83,6 +83,11 @@ pub struct StakingPosition {
     pub state: PositionState,
     /// Ledger timestamp of the withdrawal, set once the position is `Withdrawn`.
     pub withdrawn_at: Option<u64>,
+    /// Emergency withdrawal penalty rate in basis points, captured from the
+    /// configuration when the position was opened. Later admin changes to
+    /// [`StakingConfig::penalty_bps`] never apply to an existing position: the
+    /// terms of a locked position are immutable.
+    pub penalty_bps: u32,
     /// Penalty charged on an emergency withdrawal (0 for a normal unstake).
     pub penalty_paid: i128,
 }
@@ -93,7 +98,9 @@ pub struct StakingPosition {
 pub struct StakingConfig {
     /// Address allowed to pause the contract and change the penalty settings.
     pub admin: Address,
-    /// Emergency withdrawal penalty in basis points (0..=10_000).
+    /// Emergency withdrawal penalty in basis points (0..=10_000) applied to
+    /// positions opened from now on. Existing positions keep the rate they
+    /// were opened with (see [`StakingPosition::penalty_bps`]).
     pub penalty_bps: u32,
     /// Address receiving the emergency withdrawal penalties.
     pub treasury: Address,
